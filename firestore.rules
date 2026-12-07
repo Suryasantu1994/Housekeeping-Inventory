@@ -66,7 +66,7 @@ service cloud.firestore {
          resource.data.building in get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.assignedBuildings)
       );
       allow create: if isSignedIn();
-      allow update: if false;
+      allow update: if isAdmin();
       allow delete: if isAdmin();
     }
 

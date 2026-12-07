@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, query, where, orderBy } from 'firebase/firestore';
+import { collection, onSnapshot, query, where, orderBy, doc, increment, runTransaction } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, formatFirebaseTimestamp } from '../lib/firebase';
 import { Transaction, Building, Material } from '../types';
-import { Building2, Calendar, FileText, ChevronDown, Package, IndianRupee, Download, ArrowDownRight, ArrowUpRight } from 'lucide-react';
+import { Building2, Calendar, FileText, ChevronDown, Package, Download, Pencil, Trash2, X, Save, AlertTriangle, Clock } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../contexts/AuthContext';
 import jsPDF from 'jspdf';
@@ -14,6 +14,7 @@ interface MaterialSummary {
   totalQuantity: number;
   totalAmount: number;
   unit?: string;
+  entries: Transaction[];
 }
 
 interface BuildingSummary {
@@ -29,7 +30,8 @@ interface BuildingSummary {
 }
 
 export default function MonthlyReport() {
-  const { profile: currentProfile } = useAuth();
+  const { user: currentUser, profile: currentProfile } = useAuth();
+  const isAdmin = currentProfile?.role === 'admin';
   const [reportType, setReportType] = useState<'consumption' | 'received'>('consumption');
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [buildings, setBuildings] = useState<Building[]>([]);
@@ -38,13 +40,32 @@ export default function MonthlyReport() {
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
   const [expandedBuilding, setExpandedBuilding] = useState<string | null>(null);
+  const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
+
+  const [editingEntry, setEditingEntry] = useState<{ entry: Transaction; unit?: string } | null>(null);
+  const [editForm, setEditForm] = useState({
+    quantity: 1,
+    unitPrice: 0,
+    date: '',
+    note: '',
+    adjustStock: true
+  });
+  const [deleteTarget, setDeleteTarget] = useState<{
+    title: string;
+    subtitle: string;
+    entries: Transaction[];
+    materialId: string;
+    unit?: string;
+  } | null>(null);
+  const [deleteAdjustStock, setDeleteAdjustStock] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     const transPath = 'transactions';
     const buildPath = 'buildings';
     const matPath = 'materials';
 
-    const isAdmin = currentProfile?.role === 'admin';
     const assignedBuildings = currentProfile?.assignedBuildings || [];
 
     // Fetch all transactions for the selected type
@@ -64,8 +85,6 @@ export default function MonthlyReport() {
           orderBy('timestamp', 'desc')
         );
       } else {
-        // Restocks are generally global, but for non-admins we might show all restocks or none.
-        // Usually restocks are global inventory, so we show them all to staff if they have access.
         qTrans = query(
           collection(db, transPath),
           where('type', '==', 'in'),
@@ -108,7 +127,7 @@ export default function MonthlyReport() {
       unsubBuild();
       unsubMat();
     };
-  }, [currentProfile, reportType]);
+  }, [currentProfile, reportType, isAdmin]);
 
   const filteredTransactions = transactions.filter(t => {
     try {
@@ -151,20 +170,33 @@ export default function MonthlyReport() {
   // Received Materials Report Data
   const receivedSummaries: MaterialSummary[] = Array.from(
     filteredTransactions.reduce((acc, t) => {
+      if (!t.materialId && (!t.quantity || t.quantity <= 0)) return acc;
       const matId = t.materialId || 'unknown';
-      const matName = t.materialName || 'Unknown Material';
-      const existing = acc.get(matId) || { materialId: matId, materialName: matName, totalQuantity: 0, totalAmount: 0 };
-      
-      existing.totalQuantity += t.quantity;
-      existing.totalAmount += (t.quantity * t.unitPrice);
-      
       const material = materials.find(m => m.id === matId);
-      if (material) existing.unit = material.unit;
+      const matName = t.materialName || material?.name || 'Unknown Material';
+      const existing = acc.get(matId) || {
+        materialId: matId,
+        materialName: matName,
+        totalQuantity: 0,
+        totalAmount: 0,
+        unit: material?.unit,
+        entries: []
+      };
+      
+      const qty = Number(t.quantity) || 0;
+      const price = Number(t.unitPrice) || 0;
+      existing.totalQuantity += qty;
+      existing.totalAmount += qty * price;
+      if (material?.unit) existing.unit = material.unit;
+      existing.entries.push(t);
       
       acc.set(matId, existing);
       return acc;
     }, new Map<string, MaterialSummary>()).values()
   ) as MaterialSummary[];
+  receivedSummaries.forEach(s => {
+    s.entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  });
   receivedSummaries.sort((a, b) => b.totalAmount - a.totalAmount);
 
   const months = [
@@ -173,6 +205,139 @@ export default function MonthlyReport() {
   ];
 
   const years = Array.from({ length: 5 }, (_, i) => new Date().getFullYear() - i);
+
+  const toLocalDateInput = (timestamp: string) => {
+    const d = new Date(timestamp);
+    if (isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  const openEditModal = (entry: Transaction, unit?: string) => {
+    setEditingEntry({ entry, unit });
+    setEditForm({
+      quantity: Number(entry.quantity) || 1,
+      unitPrice: Number(entry.unitPrice) || 0,
+      date: toLocalDateInput(entry.timestamp),
+      note: entry.note || '',
+      adjustStock: true
+    });
+    setActionError(null);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingEntry || !isAdmin) return;
+    if (editForm.quantity <= 0) {
+      setActionError('Quantity must be greater than 0.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    setActionError(null);
+
+    try {
+      const { entry } = editingEntry;
+      await runTransaction(db, async (transaction) => {
+        const userProfileRef = doc(db, 'userProfiles', currentUser?.uid || 'unknown');
+        const transRef = doc(db, 'transactions', entry.id);
+        const hasMaterial = Boolean(entry.materialId && entry.materialId !== 'unknown');
+        const materialRef = hasMaterial ? doc(db, 'materials', entry.materialId) : null;
+
+        // 1. ALL READS FIRST
+        const [transSnap, materialSnap] = await Promise.all([
+          transaction.get(transRef),
+          materialRef ? transaction.get(materialRef) : Promise.resolve(null),
+          transaction.get(userProfileRef)
+        ]);
+
+        if (!transSnap.exists()) {
+          throw new Error('This receipt entry no longer exists.');
+        }
+
+        const oldData = transSnap.data();
+        const oldQty = Number(oldData.quantity) || 0;
+        const newQty = Number(editForm.quantity);
+        const newPrice = Number(editForm.unitPrice) || 0;
+        const qtyDiff = newQty - oldQty;
+
+        const originalDateStr = toLocalDateInput(entry.timestamp);
+        const dateChanged = Boolean(editForm.date && editForm.date !== originalDateStr);
+        const updatePayload: Record<string, any> = {
+          quantity: newQty,
+          unitPrice: newPrice,
+          totalAmount: newQty * newPrice,
+          note: editForm.note.trim()
+        };
+
+        if (dateChanged && editForm.date) {
+          updatePayload.timestamp = new Date(`${editForm.date}T12:00:00`).toISOString();
+        }
+
+        // 2. ALL WRITES AFTER READS
+        transaction.update(transRef, updatePayload);
+
+        if (editForm.adjustStock && materialRef && materialSnap && materialSnap.exists() && qtyDiff !== 0) {
+          transaction.update(materialRef, {
+            currentStock: increment(qtyDiff)
+          });
+        }
+      });
+
+      setEditingEntry(null);
+    } catch (error: any) {
+      console.error('Error updating received entry:', error);
+      setActionError(error?.message || 'Failed to update entry. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || !isAdmin) return;
+    setIsSubmitting(true);
+    setActionError(null);
+
+    try {
+      await runTransaction(db, async (transaction) => {
+        const userProfileRef = doc(db, 'userProfiles', currentUser?.uid || 'unknown');
+        const transRefs = deleteTarget.entries.map(item => doc(db, 'transactions', item.id));
+        const hasMaterial = Boolean(deleteTarget.materialId && deleteTarget.materialId !== 'unknown');
+        const materialRef = hasMaterial ? doc(db, 'materials', deleteTarget.materialId) : null;
+
+        // 1. ALL READS FIRST
+        const [transSnaps, materialSnap] = await Promise.all([
+          Promise.all(transRefs.map(ref => transaction.get(ref))),
+          materialRef ? transaction.get(materialRef) : Promise.resolve(null),
+          transaction.get(userProfileRef)
+        ]);
+
+        const totalQtyToDeduct = transSnaps.reduce((sum, snap) => {
+          if (!snap.exists()) return sum;
+          return sum + (Number(snap.data().quantity) || 0);
+        }, 0);
+
+        // 2. ALL WRITES AFTER READS
+        transSnaps.forEach(snap => {
+          if (snap.exists()) {
+            transaction.delete(snap.ref);
+          }
+        });
+
+        if (deleteAdjustStock && materialRef && materialSnap && materialSnap.exists() && totalQtyToDeduct !== 0) {
+          transaction.update(materialRef, {
+            currentStock: increment(-totalQtyToDeduct)
+          });
+        }
+      });
+
+      setDeleteTarget(null);
+    } catch (error: any) {
+      console.error('Error deleting received entry:', error);
+      setActionError(error?.message || 'Failed to delete entry. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   if (loading) {
     return <div className="flex items-center justify-center h-64 text-gray-400 font-bold uppercase tracking-widest">Generating Report...</div>;
@@ -330,7 +495,7 @@ export default function MonthlyReport() {
           <p className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-400 mb-2">Total Units</p>
           <div className="flex items-baseline gap-2">
             <span className="text-3xl font-black tracking-tighter text-gray-900">
-              {filteredTransactions.reduce((acc, t) => acc + t.quantity, 0).toLocaleString()}
+              {filteredTransactions.reduce((acc, t) => acc + (Number(t.quantity) || 0), 0).toLocaleString()}
             </span>
             <span className="text-xs font-bold text-gray-400">Units</span>
           </div>
@@ -454,38 +619,195 @@ export default function MonthlyReport() {
                 key="received-materials-container"
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
-                className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm overflow-hidden"
+                className="space-y-3"
               >
-                <div className="p-8 space-y-6">
-                  <div className="grid grid-cols-12 px-6 py-2 text-[10px] font-black text-gray-400 uppercase tracking-widest">
-                    <div className="col-span-6">Material Details</div>
-                    <div className="col-span-3 text-center">Total Received</div>
-                    <div className="col-span-3 text-right">Total Value</div>
-                  </div>
-                  <div className="space-y-3">
-                    {receivedSummaries.map((summary, idx) => (
-                      <div key={summary.materialId || idx} className="grid grid-cols-12 px-6 py-5 bg-gray-50 rounded-[1.5rem] items-center hover:bg-blue-50 transition-all group border border-transparent hover:border-blue-100">
-                        <div className="col-span-6 flex items-center gap-4">
-                          <div className="p-3 bg-white rounded-xl shadow-sm border border-gray-100 group-hover:scale-110 transition-transform">
+                {receivedSummaries.map((summary, idx) => {
+                  const isExpanded = expandedMaterial === summary.materialId;
+                  return (
+                    <div
+                      key={summary.materialId || idx}
+                      className="bg-white rounded-[2rem] border border-gray-100 shadow-sm overflow-hidden"
+                    >
+                      <div
+                        onClick={() => setExpandedMaterial(isExpanded ? null : summary.materialId)}
+                        className="p-6 md:px-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-gray-50/70 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-4 min-w-0">
+                          <div className="p-3.5 bg-blue-50 rounded-2xl shrink-0">
                             <Package className="w-5 h-5 text-blue-600" />
                           </div>
-                          <span className="font-black text-gray-900 text-lg tracking-tight">{summary.materialName}</span>
+                          <div className="min-w-0">
+                            <h4 className="font-black text-gray-900 text-lg tracking-tight truncate">{summary.materialName}</h4>
+                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mt-0.5">
+                              {summary.entries.length} {summary.entries.length === 1 ? 'receipt entry' : 'receipt entries'}
+                            </p>
+                          </div>
                         </div>
-                        <div className="col-span-3 text-center">
-                          <span className="text-xl font-black text-gray-900 tracking-tighter">
-                            {summary.totalQuantity.toLocaleString()}
-                          </span>
-                          <span className="ml-1.5 text-[10px] font-black text-gray-400 uppercase tracking-widest">{summary.unit}</span>
-                        </div>
-                        <div className="col-span-3 text-right">
-                          <span className="text-xl font-black text-blue-600 tracking-tighter">
-                            ₹{summary.totalAmount.toLocaleString()}
-                          </span>
+
+                        <div className="flex items-center justify-between sm:justify-end gap-6 sm:gap-8">
+                          <div className="text-left sm:text-center">
+                            <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-0.5">Total Received</p>
+                            <div className="flex items-baseline gap-1.5">
+                              <span className="text-xl font-black text-gray-900 tracking-tighter">
+                                {summary.totalQuantity.toLocaleString()}
+                              </span>
+                              {summary.unit && (
+                                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">{summary.unit}</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right">
+                            <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-0.5">Total Value</p>
+                            <span className="text-xl font-black text-blue-600 tracking-tighter">
+                              ₹{summary.totalAmount.toLocaleString()}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (summary.entries.length === 1) {
+                                      openEditModal(summary.entries[0], summary.unit);
+                                    } else {
+                                      setExpandedMaterial(summary.materialId);
+                                    }
+                                  }}
+                                  className="p-2.5 bg-blue-50 text-blue-600 rounded-xl hover:bg-blue-100 transition-colors"
+                                  title={summary.entries.length === 1 ? 'Edit Received Entry' : 'View Entries to Edit'}
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActionError(null);
+                                    setDeleteAdjustStock(true);
+                                    setDeleteTarget({
+                                      title: summary.entries.length === 1 ? 'Delete Received Entry' : 'Delete All Monthly Receipts',
+                                      subtitle: summary.entries.length === 1
+                                        ? `Remove ${summary.totalQuantity.toLocaleString()} ${summary.unit || 'units'} of ${summary.materialName}?`
+                                        : `Remove all ${summary.entries.length} receipt entries (${summary.totalQuantity.toLocaleString()} ${summary.unit || 'units'}) for ${summary.materialName} in ${months[selectedMonth]} ${selectedYear}?`,
+                                      entries: summary.entries,
+                                      materialId: summary.materialId,
+                                      unit: summary.unit
+                                    });
+                                  }}
+                                  className="p-2.5 bg-red-50 text-red-600 rounded-xl hover:bg-red-100 transition-colors"
+                                  title="Delete Received Material"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              className={`p-2.5 rounded-xl transition-all ${isExpanded ? 'bg-gray-900 text-white rotate-180' : 'bg-gray-100 text-gray-400'}`}
+                              title={isExpanded ? 'Collapse' : 'View Individual Receipts'}
+                            >
+                              <ChevronDown className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    ))}
-                  </div>
-                </div>
+
+                      <AnimatePresence>
+                        {isExpanded && (
+                          <motion.div
+                            key={`received-entries-${summary.materialId}`}
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            className="border-t border-gray-100 bg-gray-50/50 overflow-hidden"
+                          >
+                            <div className="p-6 md:px-8 space-y-3">
+                              <div className="flex items-center justify-between px-2">
+                                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">
+                                  Individual Receipt Logs ({months[selectedMonth]} {selectedYear})
+                                </span>
+                              </div>
+                              {summary.entries.map((entry) => {
+                                const entryDate = new Date(entry.timestamp);
+                                const qty = Number(entry.quantity) || 0;
+                                const price = Number(entry.unitPrice) || 0;
+                                return (
+                                  <div
+                                    key={entry.id}
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm"
+                                  >
+                                    <div className="space-y-1 min-w-0">
+                                      <div className="flex flex-wrap items-center gap-3">
+                                        <span className="inline-flex items-center gap-1.5 text-xs font-black text-gray-900">
+                                          <Clock className="w-3.5 h-3.5 text-blue-500" />
+                                          {isNaN(entryDate.getTime()) ? 'Unknown Date' : entryDate.toLocaleDateString()}
+                                        </span>
+                                        {entry.userName && (
+                                          <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">
+                                            By {entry.userName}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-xs font-medium text-gray-500 truncate">
+                                        {entry.note || 'Stock received'}
+                                      </p>
+                                    </div>
+
+                                    <div className="flex items-center justify-between sm:justify-end gap-6">
+                                      <div className="text-left sm:text-right">
+                                        <p className="text-sm font-black text-gray-900">
+                                          +{qty.toLocaleString()} {summary.unit || ''}
+                                        </p>
+                                        <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">
+                                          @ ₹{price.toLocaleString()} = ₹{(qty * price).toLocaleString()}
+                                        </p>
+                                      </div>
+
+                                      {isAdmin && (
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditModal(entry, summary.unit)}
+                                            className="p-2 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-xl transition-colors"
+                                            title="Edit Entry"
+                                          >
+                                            <Pencil className="w-3.5 h-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setActionError(null);
+                                              setDeleteAdjustStock(true);
+                                              setDeleteTarget({
+                                                title: 'Delete Receipt Entry',
+                                                subtitle: `Remove ${qty.toLocaleString()} ${summary.unit || 'units'} of ${summary.materialName} from ${isNaN(entryDate.getTime()) ? 'this month' : entryDate.toLocaleDateString()}?`,
+                                                entries: [entry],
+                                                materialId: summary.materialId,
+                                                unit: summary.unit
+                                              });
+                                            }}
+                                            className="p-2 text-red-600 bg-red-50 hover:bg-red-100 rounded-xl transition-colors"
+                                            title="Delete Entry"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  );
+                })}
               </motion.div>
             ) : (
               <motion.div key="no-received-records" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
@@ -495,6 +817,229 @@ export default function MonthlyReport() {
           )}
         </AnimatePresence>
       </div>
+
+      {/* Edit Received Entry Modal */}
+      <AnimatePresence>
+        {editingEntry && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-6">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => !isSubmitting && setEditingEntry(null)}
+              className="absolute inset-0 bg-gray-900/60 backdrop-blur-xl"
+            />
+            <motion.div
+              initial={{ y: 40, opacity: 0, scale: 0.95 }}
+              animate={{ y: 0, opacity: 1, scale: 1 }}
+              exit={{ y: 40, opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-[2.5rem] p-8 sm:p-10 max-w-md w-full shadow-[0_32px_64px_-16px_rgba(0,0,0,0.3)] relative border border-gray-100"
+            >
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setEditingEntry(null)}
+                className="absolute right-8 top-8 p-3 hover:bg-gray-100 rounded-2xl text-gray-400 transition-all"
+              >
+                <X className="w-5 h-5" />
+              </button>
+
+              <div className="mb-8 pr-10">
+                <h3 className="text-2xl font-black text-gray-900 uppercase tracking-tight leading-none">
+                  Edit Received Entry
+                </h3>
+                <p className="text-xs font-bold text-blue-600 mt-2 uppercase tracking-widest">
+                  {editingEntry.entry.materialName || 'Material'}
+                </p>
+              </div>
+
+              <form onSubmit={handleSaveEdit} className="space-y-5">
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">
+                      Quantity {editingEntry.unit ? `(${editingEntry.unit})` : ''}
+                    </label>
+                    <input
+                      required
+                      type="number"
+                      min="1"
+                      step="any"
+                      className="w-full px-5 py-3.5 bg-gray-50 border-none rounded-2xl font-bold text-gray-900 focus:ring-2 focus:ring-blue-500 outline-none shadow-inner"
+                      value={editForm.quantity}
+                      onChange={(e) => setEditForm(prev => ({ ...prev, quantity: parseFloat(e.target.value) || 0 }))}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">
+                      Unit Price (₹)
+                    </label>
+                    <input
+                      required
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      className="w-full px-5 py-3.5 bg-gray-50 border-none rounded-2xl font-bold text-gray-900 focus:ring-2 focus:ring-blue-500 outline-none shadow-inner"
+                      value={editForm.unitPrice}
+                      onChange={(e) => setEditForm(prev => ({ ...prev, unitPrice: parseFloat(e.target.value) || 0 }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">
+                    Receipt Date
+                  </label>
+                  <input
+                    required
+                    type="date"
+                    className="w-full px-5 py-3.5 bg-gray-50 border-none rounded-2xl font-bold text-gray-900 focus:ring-2 focus:ring-blue-500 outline-none shadow-inner cursor-pointer"
+                    value={editForm.date}
+                    onChange={(e) => setEditForm(prev => ({ ...prev, date: e.target.value }))}
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">
+                    Reference / Note
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full px-5 py-3.5 bg-gray-50 border-none rounded-2xl font-bold text-gray-900 focus:ring-2 focus:ring-blue-500 outline-none shadow-inner"
+                    placeholder="e.g., Purchase Order Received"
+                    value={editForm.note}
+                    onChange={(e) => setEditForm(prev => ({ ...prev, note: e.target.value }))}
+                  />
+                </div>
+
+                <div className="p-4 bg-blue-50/70 rounded-2xl border border-blue-100 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black text-blue-600 uppercase tracking-widest">Updated Value</span>
+                    <span className="text-lg font-black text-blue-700">
+                      ₹{((Number(editForm.quantity) || 0) * (Number(editForm.unitPrice) || 0)).toLocaleString()}
+                    </span>
+                  </div>
+
+                  {editingEntry.entry.materialId && editingEntry.entry.materialId !== 'unknown' && (
+                    <label className="flex items-start gap-3 cursor-pointer pt-2 border-t border-blue-100">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 rounded border-blue-300 text-blue-600 focus:ring-blue-500"
+                        checked={editForm.adjustStock}
+                        onChange={(e) => setEditForm(prev => ({ ...prev, adjustStock: e.target.checked }))}
+                      />
+                      <span className="text-xs font-bold text-gray-700 leading-snug">
+                        Also adjust current inventory stock
+                        {(() => {
+                          const diff = (Number(editForm.quantity) || 0) - (Number(editingEntry.entry.quantity) || 0);
+                          if (diff === 0) return ' (no change)';
+                          return ` (${diff > 0 ? '+' : ''}${diff} ${editingEntry.unit || 'units'})`;
+                        })()}
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                {actionError && (
+                  <p className="text-xs font-bold text-red-600 bg-red-50 p-3 rounded-xl border border-red-100">
+                    {actionError}
+                  </p>
+                )}
+
+                <div className="pt-2 flex gap-3">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setEditingEntry(null)}
+                    className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-gray-200 transition-all"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="flex-1 py-4 bg-gray-900 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-gray-800 transition-all shadow-xl shadow-gray-200 flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    {isSubmitting ? 'Saving...' : 'Save Changes'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Confirmation Modal */}
+      <AnimatePresence>
+        {deleteTarget && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-6">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => !isSubmitting && setDeleteTarget(null)}
+              className="absolute inset-0 bg-gray-900/60 backdrop-blur-xl"
+            />
+            <motion.div
+              initial={{ y: 40, opacity: 0, scale: 0.95 }}
+              animate={{ y: 0, opacity: 1, scale: 1 }}
+              exit={{ y: 40, opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-[2.5rem] p-8 sm:p-10 max-w-md w-full shadow-[0_32px_64px_-16px_rgba(0,0,0,0.3)] relative border border-gray-100"
+            >
+              <div className="w-14 h-14 bg-red-50 text-red-600 rounded-2xl flex items-center justify-center mb-6">
+                <AlertTriangle className="w-7 h-7" />
+              </div>
+
+              <h3 className="text-2xl font-black text-gray-900 uppercase tracking-tight leading-none">
+                {deleteTarget.title}
+              </h3>
+              <p className="text-sm font-medium text-gray-500 mt-3 leading-relaxed">
+                {deleteTarget.subtitle}
+              </p>
+
+              {deleteTarget.materialId && deleteTarget.materialId !== 'unknown' && (
+                <label className="mt-6 flex items-start gap-3 p-4 bg-gray-50 rounded-2xl border border-gray-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 rounded border-gray-300 text-red-600 focus:ring-red-500"
+                    checked={deleteAdjustStock}
+                    onChange={(e) => setDeleteAdjustStock(e.target.checked)}
+                  />
+                  <span className="text-xs font-bold text-gray-700 leading-snug">
+                    Also deduct this received quantity from current inventory stock
+                  </span>
+                </label>
+              )}
+
+              {actionError && (
+                <p className="mt-4 text-xs font-bold text-red-600 bg-red-50 p-3 rounded-xl border border-red-100">
+                  {actionError}
+                </p>
+              )}
+
+              <div className="mt-8 flex gap-3">
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setDeleteTarget(null)}
+                  className="flex-1 py-4 bg-gray-100 text-gray-600 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-gray-200 transition-all"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={handleConfirmDelete}
+                  className="flex-1 py-4 bg-red-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-red-700 transition-all shadow-xl shadow-red-200 flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  {isSubmitting ? 'Deleting...' : 'Delete'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
