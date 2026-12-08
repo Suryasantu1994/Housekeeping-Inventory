@@ -16,6 +16,7 @@ export interface Material {
 
 export interface Transaction {
   id: string;
+  purchaseId?: string;
   materialId: string;
   materialName?: string; // For display
   type: 'in' | 'out';
@@ -25,7 +26,7 @@ export interface Transaction {
   note?: string;
   building?: string;
   totalAmount?: number;
-  userId?: string;
+  userId?: string | null;
   userName?: string;
 }
 
