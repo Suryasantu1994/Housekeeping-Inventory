@@ -2,10 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { collection, onSnapshot, query, orderBy, addDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { Material, Vendor, PurchaseItem } from '../types';
-import { Truck, AlertTriangle, Download, Calculator, Search, ShoppingCart, Check } from 'lucide-react';
+import { Truck, AlertTriangle, Download, Calculator, Search, ShoppingCart, Check, FileSpreadsheet } from 'lucide-react';
 import { motion } from 'motion/react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 
 interface IndentMaterialRow {
   materialId: string;
@@ -208,6 +209,101 @@ export default function StockIndent() {
     pdf.save(`${indent.vendorName.replace(/\s+/g, '_')}_Stock_Indent.pdf`);
   };
 
+  const exportAllToExcel = () => {
+    if (vendorIndents.length === 0) return;
+
+    const detailRows = vendorIndents.flatMap(indent =>
+      indent.items.map(item => ({
+        'Vendor Name': indent.vendorName,
+        'Vendor Phone': indent.phone || '',
+        'Material Name': item.name,
+        'Category': item.category,
+        'Unit': item.unit,
+        'Current Stock': item.currentStock,
+        'Min Stock': item.minStock,
+        'Stock Status': item.isLowStock ? 'Low Stock' : 'In Stock',
+        'Unit Price (INR)': item.unitPrice,
+        'Stock Value (INR)': item.stockValue,
+        'Indent Qty': item.required,
+        'Indent Value (INR)': item.totalValue
+      }))
+    );
+
+    const totalIndentQty = vendorIndents.reduce(
+      (sum, v) => sum + v.items.reduce((s, item) => s + item.required, 0),
+      0
+    );
+
+    detailRows.push({
+      'Vendor Name': 'GRAND TOTAL',
+      'Vendor Phone': '',
+      'Material Name': `${totalMaterialsCount} Materials`,
+      'Category': '',
+      'Unit': '',
+      'Current Stock': '' as unknown as number,
+      'Min Stock': '' as unknown as number,
+      'Stock Status': '',
+      'Unit Price (INR)': '' as unknown as number,
+      'Stock Value (INR)': totalStockValue,
+      'Indent Qty': totalIndentQty,
+      'Indent Value (INR)': totalIndentValue
+    });
+
+    const summaryRows = vendorIndents.map(indent => ({
+      'Vendor Name': indent.vendorName,
+      'Contact Person': indent.contactPerson || '',
+      'Phone': indent.phone || '',
+      'Materials Count': indent.items.length,
+      'Low Stock Items': indent.lowStockCount,
+      'Total Stock Value (INR)': indent.totalStockValue,
+      'Total Indent Value (INR)': indent.totalVendorValue
+    }));
+
+    summaryRows.push({
+      'Vendor Name': 'GRAND TOTAL',
+      'Contact Person': '',
+      'Phone': '',
+      'Materials Count': totalMaterialsCount,
+      'Low Stock Items': vendorIndents.reduce((sum, v) => sum + v.lowStockCount, 0),
+      'Total Stock Value (INR)': totalStockValue,
+      'Total Indent Value (INR)': totalIndentValue
+    });
+
+    const wb = XLSX.utils.book_new();
+
+    const wsDetails = XLSX.utils.json_to_sheet(detailRows);
+    wsDetails['!cols'] = [
+      { wch: 24 },
+      { wch: 15 },
+      { wch: 28 },
+      { wch: 18 },
+      { wch: 12 },
+      { wch: 14 },
+      { wch: 12 },
+      { wch: 13 },
+      { wch: 16 },
+      { wch: 18 },
+      { wch: 12 },
+      { wch: 18 }
+    ];
+    XLSX.utils.book_append_sheet(wb, wsDetails, 'All Vendor Indents');
+
+    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+    wsSummary['!cols'] = [
+      { wch: 26 },
+      { wch: 20 },
+      { wch: 15 },
+      { wch: 16 },
+      { wch: 16 },
+      { wch: 22 },
+      { wch: 22 }
+    ];
+    XLSX.utils.book_append_sheet(wb, wsSummary, 'Vendor Summary');
+
+    const dateStamp = new Date().toISOString().split('T')[0];
+    XLSX.writeFile(wb, `Stock_Indent_Report_All_${dateStamp}.xlsx`);
+  };
+
   const handleCreatePurchaseOrder = async (indent: VendorIndent) => {
     if (!indent.vendorId) return;
     const orderableItems = indent.items.filter(item => item.required > 0);
@@ -272,9 +368,20 @@ export default function StockIndent() {
             </div>
           </div>
         </div>
-        <div className="lg:text-right">
-          <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-1">Total Indent Value</p>
-          <p className="text-4xl sm:text-5xl font-black tracking-tighter">₹{totalIndentValue.toLocaleString()}</p>
+        <div className="flex flex-col lg:items-end gap-4">
+          <div className="lg:text-right">
+            <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-1">Total Indent Value</p>
+            <p className="text-4xl sm:text-5xl font-black tracking-tighter">₹{totalIndentValue.toLocaleString()}</p>
+          </div>
+          <button
+            type="button"
+            disabled={vendorIndents.length === 0}
+            onClick={exportAllToExcel}
+            className="inline-flex items-center justify-center gap-2.5 px-5 py-3 bg-emerald-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-950/30 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Export Excel (All)
+          </button>
         </div>
       </div>
 
