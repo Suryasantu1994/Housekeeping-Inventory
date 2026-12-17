@@ -122,7 +122,7 @@ export default function Layout() {
             transition={{ delay: 0.2, type: "spring", stiffness: 260, damping: 20 }}
             className="w-24 h-24 bg-white rounded-3xl flex items-center justify-center mx-auto mb-8 border border-gray-100 shadow-sm p-4"
           >
-            <img src={logo} alt="Logo" className="w-full h-full object-contain" />
+            <img src="/assets/aistudio/image_6d1f6d77.png" alt="Logo" className="w-full h-full object-contain" />
           </motion.div>
           
           <motion.h1 
@@ -182,7 +182,7 @@ export default function Layout() {
           <div className="flex items-center justify-between mb-12">
             <div className={`flex items-center gap-3 transition-all duration-300 ${isCollapsed ? 'opacity-0 hidden' : 'opacity-100'}`}>
               <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center shrink-0 overflow-hidden border border-gray-100 shadow-sm">
-                <img src={logo} alt="Logo" className="w-full h-full object-cover" />
+                <img src="/assets/aistudio/image_6d1f6d77.png" alt="Logo" className="w-full h-full object-contain" />
               </div>
               <h1 className="text-xl font-black text-gray-900 tracking-tight whitespace-nowrap">HK MATERIALS</h1>
             </div>
