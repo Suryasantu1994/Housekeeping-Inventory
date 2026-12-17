@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, query, orderBy, addDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, onSnapshot, query, orderBy, serverTimestamp, writeBatch, doc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { Material, Vendor, PurchaseItem } from '../types';
 import { Truck, AlertTriangle, Download, Calculator, Search, ShoppingCart, Check, FileSpreadsheet } from 'lucide-react';
@@ -43,8 +43,8 @@ export default function StockIndent() {
   const [stockFilter, setStockFilter] = useState<'all' | 'low'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [customQuantities, setCustomQuantities] = useState<Record<string, number>>({});
-  const [creatingOrderFor, setCreatingOrderFor] = useState<string | null>(null);
-  const [createdOrderVendor, setCreatedOrderVendor] = useState<string | null>(null);
+  const [isCreatingPO, setIsCreatingPO] = useState(false);
+  const [createdOrdersCount, setCreatedOrdersCount] = useState<number | null>(null);
 
   useEffect(() => {
     const unsubMaterials = onSnapshot(
@@ -127,7 +127,7 @@ export default function StockIndent() {
     }
 
     const suggestedQty = isLowStock ? Math.max(0, (min * 2) - current) : 0;
-    const required = customQuantities[m.id] !== undefined ? customQuantities[m.id] : suggestedQty;
+    const required = customQuantities[m.id] !== undefined ? customQuantities[m.id] : 0;
     const stockValue = current * unitPrice;
     const totalValue = required * unitPrice;
 
@@ -168,6 +168,9 @@ export default function StockIndent() {
   const totalStockValue = vendorIndents.reduce((sum, v) => sum + v.totalStockValue, 0);
   const totalIndentValue = vendorIndents.reduce((sum, v) => sum + v.totalVendorValue, 0);
   const totalMaterialsCount = vendorIndents.reduce((sum, v) => sum + v.items.length, 0);
+  const orderableVendors = allVendorIndents.filter(
+    indent => Boolean(indent.vendorId) && indent.items.some(item => item.required > 0)
+  );
 
   const handleQuantityChange = (materialId: string, value: string) => {
     const parsed = Math.max(0, parseInt(value, 10) || 0);
@@ -304,40 +307,47 @@ export default function StockIndent() {
     XLSX.writeFile(wb, `Stock_Indent_Report_All_${dateStamp}.xlsx`);
   };
 
-  const handleCreatePurchaseOrder = async (indent: VendorIndent) => {
-    if (!indent.vendorId) return;
-    const orderableItems = indent.items.filter(item => item.required > 0);
-    if (orderableItems.length === 0) return;
+  const handleCreateAllPurchaseOrders = async () => {
+    if (orderableVendors.length === 0) return;
 
-    setCreatingOrderFor(indent.vendorKey);
+    setIsCreatingPO(true);
     try {
-      const purchaseItems: PurchaseItem[] = orderableItems.map(item => ({
-        materialId: item.materialId,
-        materialName: item.name,
-        quantity: item.required,
-        unitPrice: item.unitPrice
-      }));
+      const batch = writeBatch(db);
+      const todayLabel = new Date().toLocaleDateString();
 
-      const totalAmount = purchaseItems.reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0);
+      orderableVendors.forEach((indent) => {
+        const orderableItems = indent.items.filter(item => item.required > 0);
+        const purchaseItems: PurchaseItem[] = orderableItems.map(item => ({
+          materialId: item.materialId,
+          materialName: item.name,
+          quantity: item.required,
+          unitPrice: item.unitPrice
+        }));
 
-      await addDoc(collection(db, 'purchases'), {
-        vendorId: indent.vendorId,
-        vendorName: indent.vendorName,
-        items: purchaseItems,
-        totalAmount,
-        status: 'pending',
-        timestamp: serverTimestamp(),
-        note: `Created from Stock Indent (${new Date().toLocaleDateString()})`
+        const totalAmount = purchaseItems.reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0);
+
+        const purchaseRef = doc(collection(db, 'purchases'));
+        batch.set(purchaseRef, {
+          vendorId: indent.vendorId,
+          vendorName: indent.vendorName,
+          items: purchaseItems,
+          totalAmount,
+          status: 'pending',
+          timestamp: serverTimestamp(),
+          note: `Created from Stock Indent (${todayLabel})`
+        });
       });
 
-      setCreatedOrderVendor(indent.vendorKey);
+      await batch.commit();
+
+      setCreatedOrdersCount(orderableVendors.length);
       setTimeout(() => {
-        setCreatedOrderVendor(prev => (prev === indent.vendorKey ? null : prev));
+        setCreatedOrdersCount(null);
       }, 3000);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'purchases');
     } finally {
-      setCreatingOrderFor(null);
+      setIsCreatingPO(false);
     }
   };
 
@@ -373,15 +383,48 @@ export default function StockIndent() {
             <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-1">Total Indent Value</p>
             <p className="text-4xl sm:text-5xl font-black tracking-tighter">₹{totalIndentValue.toLocaleString()}</p>
           </div>
-          <button
-            type="button"
-            disabled={vendorIndents.length === 0}
-            onClick={exportAllToExcel}
-            className="inline-flex items-center justify-center gap-2.5 px-5 py-3 bg-emerald-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-950/30 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            Export Excel (All)
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={orderableVendors.length === 0 || isCreatingPO}
+              onClick={handleCreateAllPurchaseOrders}
+              title={
+                orderableVendors.length > 0
+                  ? `Create Purchase Orders for ${orderableVendors.length} vendor(s)`
+                  : 'Enter Indent Qty above 0 for at least one vendor item to create POs'
+              }
+              className={`inline-flex items-center justify-center gap-2.5 px-5 py-3 rounded-2xl font-black text-xs uppercase tracking-widest transition-all shadow-lg active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+                createdOrdersCount !== null
+                  ? 'bg-emerald-500 text-white shadow-emerald-950/30'
+                  : 'bg-blue-600 text-white hover:bg-blue-700 shadow-blue-950/30'
+              }`}
+            >
+              {createdOrdersCount !== null ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  Created {createdOrdersCount} {createdOrdersCount === 1 ? 'PO' : 'POs'}
+                </>
+              ) : (
+                <>
+                  <ShoppingCart className="w-4 h-4" />
+                  {isCreatingPO
+                    ? 'Creating PO...'
+                    : orderableVendors.length > 0
+                    ? `Create PO (${orderableVendors.length})`
+                    : 'Create PO'}
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={vendorIndents.length === 0}
+              onClick={exportAllToExcel}
+              className="inline-flex items-center justify-center gap-2.5 px-5 py-3 bg-emerald-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-950/30 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Export Excel (All)
+            </button>
+          </div>
         </div>
       </div>
 
@@ -437,7 +480,6 @@ export default function StockIndent() {
 
       <div className="grid grid-cols-1 gap-8">
         {vendorIndents.map((indent) => {
-          const hasOrderableItems = Boolean(indent.vendorId) && indent.items.some(i => i.required > 0);
           return (
             <motion.div
               key={indent.vendorKey}
@@ -479,31 +521,6 @@ export default function StockIndent() {
                       <Download className="w-3.5 h-3.5" />
                       PDF
                     </button>
-                    {indent.vendorId && (
-                      <button
-                        type="button"
-                        disabled={!hasOrderableItems || creatingOrderFor === indent.vendorKey}
-                        onClick={() => handleCreatePurchaseOrder(indent)}
-                        className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed ${
-                          createdOrderVendor === indent.vendorKey
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-blue-600 text-white hover:bg-blue-700'
-                        }`}
-                        title={hasOrderableItems ? 'Create Purchase Order from Indent Quantities' : 'Enter Indent Qty above 0 to create an order'}
-                      >
-                        {createdOrderVendor === indent.vendorKey ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            Order Created
-                          </>
-                        ) : (
-                          <>
-                            <ShoppingCart className="w-3.5 h-3.5" />
-                            {creatingOrderFor === indent.vendorKey ? 'Creating...' : 'Create PO'}
-                          </>
-                        )}
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
